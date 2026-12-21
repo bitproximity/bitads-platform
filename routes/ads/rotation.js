@@ -132,6 +132,81 @@ router.get('/:slotApiKey', async (req, res) => {
   }
 });
 
+// GET /api/ads/rotation/:slotApiKey/eligible — lista de solo lectura de los creativos de AUDIO vigentes
+// en el slot, para players que guardan las cuñas y suenan sin conexión (Bit Music). NO registra impresiones:
+// cada reproducción real se reporta después con POST /impression, así nada se cuenta dos veces.
+router.get('/:slotApiKey/eligible', async (req, res) => {
+  const { slotApiKey } = req.params;
+  try {
+    const { data: slot, error: slotErr } = await supabaseAdmin
+      .from('ad_slots')
+      .select('id, slot_type')
+      .eq('slot_api_key', slotApiKey)
+      .eq('status', 'active')
+      .single();
+    if (slotErr || !slot) {
+      return res.status(404).json({ error: 'Slot no encontrado, inactivo, o api key inválida' });
+    }
+    if (slot.slot_type !== 'audio') {
+      return res.status(400).json({ error: 'Este endpoint solo aplica a slots de audio' });
+    }
+
+    const today = new Date().toISOString().slice(0, 10);
+    const { data: bookings, error: bookingsErr } = await supabaseAdmin
+      .from('ad_campaign_slots')
+      .select(`
+        id, weight,
+        ad_campaigns!inner(id, status, start_date, end_date, targeting, frequency_cap_per_day)
+      `)
+      .eq('slot_id', slot.id)
+      .in('status', ['scheduled', 'running'])
+      .eq('ad_campaigns.status', 'active')
+      .lte('ad_campaigns.start_date', today)
+      .gte('ad_campaigns.end_date', today);
+    if (bookingsErr) throw bookingsErr;
+
+    const creatives = [];
+    for (const booking of bookings || []) {
+      const campaign = booking.ad_campaigns;
+
+      if (campaign.frequency_cap_per_day > 0) {
+        const { count } = await supabaseAdmin
+          .from('ad_impressions')
+          .select('id', { count: 'exact', head: true })
+          .eq('campaign_slot_id', booking.id)
+          .gte('occurred_at', `${today}T00:00:00Z`);
+        if (count >= campaign.frequency_cap_per_day) continue;
+      }
+
+      const { data: rows } = await supabaseAdmin
+        .from('ad_creatives')
+        .select('id, creative_type, file_url, duration_sec')
+        .eq('campaign_id', campaign.id)
+        .eq('creative_type', 'audio')
+        .eq('review_status', 'approved')
+        .contains('applicable_slot_types', ['audio']);
+
+      for (const row of rows || []) {
+        creatives.push({
+          id: row.id,
+          type: row.creative_type,
+          file_url: row.file_url,
+          duration_sec: row.duration_sec,
+          campaign_slot_id: booking.id,
+          weight: booking.weight || 1,
+          ends_on: campaign.end_date,
+          dayparts: (campaign.targeting && campaign.targeting.dayparts) || []
+        });
+      }
+    }
+
+    res.json({ creatives });
+  } catch (err) {
+    console.error('[ads/rotation] GET /:slotApiKey/eligible', err);
+    res.status(500).json({ error: 'Error en el motor de rotación' });
+  }
+});
+
 // POST /api/ads/rotation/impression — reportar conteo estimado real
 // (tráfico frente a pantalla, conexiones wifi, plays de audio completos)
 router.post('/impression', async (req, res) => {
